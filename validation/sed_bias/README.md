@@ -69,3 +69,25 @@ the bin instead of #31's hats. 3 months, index from `Em` alone:
 | `hist_simple`, bin-uniform | -2.044 | -2.078 |
 | NN response (MC) | -2.046 | -2.060 |
 | NN response (MC), 3 h window only | -2.088 | -2.089 |
+
+## Correction: Earth occultation (#37)
+
+The tables above used the full livetime as exposure. The DC3 Crab simulation **does** include Earth
+occultation: 23% of the livetime is occulted and the event rate then is 0.0016 Hz vs 1.036 Hz
+(`occ_check.py`). The earlier "no occultation" conclusion came from `get_dwell_map(earth_occ=True)`,
+which had the frame bug fixed in israelmcmc-ai/cosipy#37 (run `occ_check.py` with that branch).
+The unbinned folding (adaptive `_earth_occ`, Trapz `get_earth_occ`) and the generators take a
+`SkyCoord` and were never affected. Redone with the corrected exposure (`fit_occfix.py`):
+
+| Em-only index, 3 months | 100 keV - 10 MeV | 200 keV - 5 MeV |
+|---|---|---|
+| NN response (MC) | -2.005 | -2.012 |
+| `hist_nn`, hats (#31) | -2.044 | -2.058 |
+| `hist_nn`, bin-uniform | -2.029 | -2.010 |
+| `hist_simple`, hats (#31) | -2.010 | -2.056 |
+| `hist_simple`, bin-uniform | -1.994 | -2.023 |
+| DC4 binned (coarse treatment, not a precise reference) | -1.960 | |
+
+So the NN response is unbiased, and most of the `hist_*` bias between 200 keV and 5 MeV comes from
+the `Epsilon` hats of #31; the binned-response numbers above (-2.002) agreed with -2.00 only by
+accident.
