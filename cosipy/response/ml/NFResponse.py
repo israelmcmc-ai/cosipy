@@ -107,6 +107,11 @@ class NFResponse(NFBase):
         return self._is_polarized
     
     @property
+    def measured_bounds(self):
+        """Measured-energy (keV) and kinematic scattering-angle (rad) bounds of the density model."""
+        return tuple(self._density_input['menergy_cuts']), tuple(self._density_input['phi_cuts'])
+
+    @property
     def area_batch_size(self) -> int:
         return self._area_batch_size
     

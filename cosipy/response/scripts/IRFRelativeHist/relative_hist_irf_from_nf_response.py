@@ -12,51 +12,23 @@ it divides those contents by each bin's phase-space volume to get the
 differential effective area it actually interpolates on (see
 IRFRelativeHistUnpolarized.__init__ and its docstring).
 
-This script does the inverse operation with 0-order (midpoint rule)
-integration: for every bin of a target 6D grid it
+For each incident direction and energy, the midpoint fill multiplies the NN
+density by the bin's measured-energy width, CDS phase-space volume and
+effective area. It uses the overlap with the model's measured-energy and
+scattering-angle cuts. Where a bin crosses the physical CDS boundary
+(0 < Phi + Theta < pi), it integrates the density at two Gauss nodes in
+each angular dimension over the physical region. Empty overlaps have zero
+area. Interior bins retain the midpoint approximation.
 
-  1. evaluates the NF response's differential effective area
-     (= effective_area(NuLambda, Ei) * event_probability_density(...)) at
-     the bin *center*, and
-  2. multiplies it by that bin's phase-space volume,
+With --calibrate, draw joint NN events at each (NuLambda, Ei) center and
+iteratively scale the four measured-axis marginals of the midpoint table.
+A measured-axis bin with no calibration draws gets zero mass. The targets
+apply to cell masses before any downstream density interpolation.
 
-which is exactly the per-bin content IRFRelativeHistUnpolarized expects.
-The phase-space formulas used here are copied verbatim from
-IRFRelativeHistUnpolarized.__init__ so that re-loading the produced file
-divides out precisely what was multiplied in here.
-
-Caveats of the 0-order approximation:
-  - Only accurate if bins are narrow enough that the response doesn't vary
-    much across a bin. Coarse bins (e.g. wide Ei bins at low energy, where
-    the response changes quickly) will be biased.
-  - A bin whose (Phi, Theta) corner is only partially in the physical region
-    (Phi+Theta in [0, pi]) is still filled by evaluating at the (clipped) bin
-    center, weighted by its (correctly clipped) phase space -- bins that are
-    *entirely* unphysical are skipped and left at zero, matching how
-    IRFRelativeHistUnpolarized itself zeroes those bins.
-
-Grid size / runtime
---------------------
-The bulk of the work is one call to NFResponse.evaluate_density() per chunk
-of `grid_batch_size` (Phi, Theta)-physical bin combinations of
-(NuLambda, Ei, Epsilon, Zeta). The total number of such combinations is
-roughly:
-
-    npix * nEi * nEpsilon * nPhi * nTheta * nZeta / 2
-
-(the /2 accounts for only ~half of the Phi-Theta plane being physical).
-This can get very large very quickly -- e.g. nside=8 (768 pixels) with
-10/30/50/50/50 bins in Ei/Epsilon/Phi/Theta/Zeta is already ~1.4e10
-evaluations. Pick your target binning with that in mind; `grid_batch_size`
-only bounds the *memory* used per chunk, not the total runtime.
-
-Two ways to define the target grid are supported (see `__main__` below):
-  - `axes_from_h5_template()`: reuse the NuLambda/Ei/Epsilon/Phi/Theta/Zeta
-    axes (including healpix nside and the Zeta polarization convention) of
-    an existing IRFRelativeHistUnpolarized-compatible file, e.g. so the NF
-    response can be compared bin-for-bin against a MEGAlib-derived histogram
-    response.
-  - Building an `Axes` object by hand with custom bin edges.
+The grid is defined by the axes of a template HDF5 histogram. The command
+line can replace its Ei and Epsilon edges. The Python entry point also
+accepts a custom Axes object. For the Discover GPU example and the 20 Ei /
+26 Epsilon bin configuration, see discover_nf_hist.sbatch next to this file.
 
 Total effective area (`aeff`)
 ------------------------------
@@ -67,16 +39,17 @@ only requires NFResponse.evaluate_effective_area() (no density model calls),
 it is far cheaper to evaluate than the full differential response, and is
 therefore often worth building on its own, finer grid.
 build_relative_hist_aeff() builds that standalone histogram, by default
-under an "AEFF" HDF5 group; see the USE_SEPARATE_AEFF_GRID / AEFF_ONLY
-options in `__main__` below. If it is written into the same file as the
-main "IRF" histogram, IRFRelativeHistUnpolarized.from_h5() picks it up
-automatically -- no need to pass `aeff` explicitly.
+under an "AEFF" HDF5 group; the command line writes this finer grid
+alongside the calibrated or midpoint IRF. IRFRelativeHistUnpolarized.from_h5()
+loads both groups automatically.
 """
 
+import argparse
 import logging
 from pathlib import Path
 from typing import List, Optional, Union
 
+import h5py
 import numpy as np
 import torch
 
@@ -86,7 +59,6 @@ from histpy import Histogram, Axes, Axis, HealpixAxis
 from scoords import SpacecraftFrame
 
 from cosipy.response.ml.NFResponse import NFResponse
-from cosipy.response.ml.nf_instrument_response_function import UnpolarizedNFFarFieldInstrumentResponseFunction
 from cosipy.response.relative_coordinates import RelativeCDSCoordinates
 
 logger = logging.getLogger(__name__)
@@ -121,11 +93,10 @@ def axes_from_h5_template(template_path: Union[str, Path]) -> Axes:
         axes ['NuLambda', 'Ei', 'Epsilon', 'Phi', 'Theta', 'Zeta'].
     """
 
-    template = Histogram.open(template_path, "IRF")
-
-    _validate_axes(template.axes)
-
-    return template.axes
+    with h5py.File(template_path, "r") as h5:
+        axes = Axes.open(h5["IRF/axes"])
+    _validate_axes(axes)
+    return axes
 
 
 def _validate_axes(axes: Axes):
@@ -146,32 +117,99 @@ def _validate_axes(axes: Axes):
         raise ValueError("Zeta axis polarization convention must be defined in the spacecraft frame")
 
 
-def _phase_space_cds(phi_axis: Axis, theta_axis: Axis, zeta_axis) -> np.ndarray:
-    """Phase-space volume of every (Phi, Theta, Zeta) bin. Same formula as
-    IRFRelativeHistUnpolarized.__init__."""
+def _angular_nodes(phi_edges, arm_edges, zeta_edges, phi_limits):
+    """Physical quadrature nodes, flattened CDS bin indices and solid-angle weights."""
+    phi_edges = np.clip(phi_edges, max(0., phi_limits[0]), min(np.pi, phi_limits[1]))
+    zeta = (zeta_edges[:-1] + zeta_edges[1:]) / 2
+    # Gauss-Legendre nodes on [0, 1], each with weight 1/2.
+    gauss = (1 + np.array([-1., 1.]) / np.sqrt(3)) / 2
+    nodes = []
+    for i, (phi_lo, phi_hi) in enumerate(zip(phi_edges[:-1], phi_edges[1:])):
+        for j, (arm_lo, arm_hi) in enumerate(zip(arm_edges[:-1], arm_edges[1:])):
+            low, high = max(phi_lo, -arm_hi), min(phi_hi, np.pi - arm_lo)
+            if high <= low:
+                continue
+            volume = RelativeCDSCoordinates.get_relative_cds_phase_space(phi_lo, phi_hi, arm_lo, arm_hi, 0., 1.)
+            if phi_lo + arm_lo >= 0 and phi_hi + arm_hi <= np.pi:
+                phi = np.array([(phi_lo + phi_hi) / 2])
+                geo = phi + (arm_lo + arm_hi) / 2
+                weights = np.array([volume])
+            else:
+                phi = low + (high - low) * gauss
+                arm_low = np.maximum(arm_lo, -phi)
+                width = np.minimum(arm_hi, np.pi - phi) - arm_low
+                geo = (phi + arm_low)[:, None] + width[:, None] * gauss
+                weights = (width[:, None] * np.sin(geo)).ravel()
+                # Integrate a constant exactly using the analytic clipped volume.
+                weights *= volume / weights.sum()
+                phi, geo = np.repeat(phi, 2), geo.ravel()
+            for kin, angle, weight in zip(phi, geo, weights):
+                nodes.append((i * (len(arm_edges) - 1) + j, kin, angle, weight))
 
-    phi_edges_mesh, theta_edges_mesh, zeta_edges_mesh = np.meshgrid(
-        _to_value(phi_axis.edges, u.rad),
-        _to_value(theta_axis.edges, u.rad),
-        _to_value(zeta_axis.edges, u.rad),
-        indexing='ij')
-
-    return RelativeCDSCoordinates.get_relative_cds_phase_space(
-        phi_edges_mesh[:-1, :-1, :-1], phi_edges_mesh[1:, :-1, :-1],
-        theta_edges_mesh[:-1, :-1, :-1], theta_edges_mesh[:-1, 1:, :-1],
-        zeta_edges_mesh[:-1, :-1, :-1], zeta_edges_mesh[:-1, :-1, 1:])
+    pairs, phi, geo, weights = np.asarray(nodes).reshape(-1, 4).T
+    bins = pairs.astype(int)[:, None] * len(zeta) + np.arange(len(zeta))
+    return (bins.ravel(), np.repeat(phi, len(zeta)), np.repeat(geo, len(zeta)),
+            np.tile(zeta, len(pairs)), (weights[:, None] * np.diff(zeta_edges)).ravel())
 
 
-def _phase_space_em(ei_axis: Axis, epsilon_axis: Axis) -> np.ndarray:
-    """Phase-space volume of every (Ei, Epsilon) bin. Same formula as
-    IRFRelativeHistUnpolarized.__init__ (dEm = Ei_center * dEpsilon)."""
+def _midpoint_slice(response, photon, eps_edges, energy_limits, angular, cds_shape, batch_size):
+    """Integrate the conditional density over the represented measured space."""
+    bins, phi, lon, colat, weights = angular
+    energy = photon[2].item()
+    em = np.clip(energy * (1 + eps_edges), *energy_limits)
+    widths = np.diff(em)
+    centers = (em[:-1] + em[1:]) / 2
+    active = np.flatnonzero(widths > 0)
+    n_cds = int(np.prod(cds_shape))
+    table = np.zeros((len(widths), n_cds))
+    n = len(active) * len(bins)
+    for start in range(0, n, batch_size):
+        eps, k = np.divmod(np.arange(start, min(start + batch_size, n)), len(bins))
+        eps = active[eps]
+        source = torch.as_tensor(np.column_stack((centers[eps], phi[k], lon[k], colat[k])),
+                                 dtype=torch.float32)
+        density = np.asarray(response.evaluate_density(photon.repeat(len(k), 1), source))
+        if not np.all(np.isfinite(density)) or np.any(density < 0):
+            raise ValueError("Invalid NN density at a physical quadrature node")
+        np.add.at(table, (eps, bins[k]), density * widths[eps] * weights[k])
+    return table.reshape(len(widths), *cds_shape)
 
-    ei_centers_mesh, epsilon_widths_mesh = np.meshgrid(
-        _to_value(ei_axis.centers, u.keV),
-        _to_value(epsilon_axis.widths),
-        indexing='ij')
 
-    return ei_centers_mesh * epsilon_widths_mesh
+def _sample_marginals(response, photon, relative, edges, samples, batch_size):
+    """Count the same accepted joint draws in each of the four histograms."""
+    counts = [np.zeros(len(edge) - 1, dtype=int) for edge in edges]
+    for start in range(0, samples, batch_size):
+        size = min(batch_size, samples - start)
+        em, phi, lon, colat = np.asarray(response.sample_density(photon.repeat(size, 1)), dtype=float).T
+        direction = np.array([np.sin(colat) * np.cos(lon), np.sin(colat) * np.sin(lon), np.cos(colat)])
+        geo, az = relative.to_relative(direction)
+        zeta = (az.rad - edges[3][0]) % (2 * np.pi) + edges[3][0]
+        coords = (em / photon[2].item() - 1, phi, geo.rad - phi, zeta)
+        inside = np.logical_and.reduce([(x >= e[0]) & (x <= e[-1]) for x, e in zip(coords, edges)])
+        for marginal, x, edge in zip(counts, coords, edges):
+            marginal += np.histogram(x[inside], edge)[0]
+    return counts
+
+
+def _calibrate_slice(table, counts, samples):
+    """Iterative proportional fitting of cell masses, retaining the in-grid efficiency."""
+    retained = counts[0].sum()
+    if retained == 0:
+        raise ValueError("No calibration draws landed in the grid; increase calibration_samples")
+    table /= table.sum()
+    targets = [c / retained for c in counts]
+    axes = [tuple(j for j in range(4) if j != i) for i in range(4)]
+    for _ in range(1000):
+        for i, (ax, target) in enumerate(zip(axes, targets)):
+            marginal = table.sum(axis=ax)
+            if np.any((marginal == 0) & (target > 0)):
+                raise ValueError(f"NN samples hit an unsupported {_EXPECTED_LABELS[i+2]} bin")
+            ratio = np.divide(target, marginal, out=np.zeros_like(target), where=marginal > 0)
+            table *= np.expand_dims(ratio, ax)
+        if all(np.max(np.abs(table.sum(axis=ax) - target)) < 1e-8 for ax, target in zip(axes, targets)):
+            table *= retained / samples
+            return
+    raise RuntimeError("Measured-axis calibration did not converge after 1000 cycles")
 
 
 def _evaluate_effective_area_grid(nf_response: NFResponse,
@@ -219,12 +257,12 @@ def build_relative_hist_irf(nf_response: NFResponse,
                             grid_batch_size: int = 200_000,
                             dtype=np.float32,
                             overwrite: bool = False,
-                            show_progress: bool = True) -> Path:
+                            show_progress: bool = True,
+                            calibration_samples: int = 0) -> Path:
     """
     Build an IRFRelativeHistUnpolarized-compatible HDF5 file from an
-    UnpolarizedNFFarFieldInstrumentResponseFunction, by evaluating it at the
-    center of every bin of `axes` and multiplying by the bin's phase-space
-    volume (0-order / midpoint-rule integration). See module docstring.
+    unpolarized NFResponse using a boundary-corrected midpoint fill and
+    optional measured-axis calibration. See module docstring.
 
     Parameters
     ----------
@@ -254,7 +292,12 @@ def build_relative_hist_irf(nf_response: NFResponse,
     overwrite : bool, optional
         Passed to Histogram.write().
     show_progress : bool, optional
-        Print a progress bar over the (Phi, Theta)-bin loop.
+        Print a progress bar over incident directions.
+    calibration_samples : int, optional
+        Number of joint NN draws per incident direction and energy. Zero
+        (default) keeps the boundary-corrected midpoint fill. A positive
+        number matches the four measured marginals to their empirical bin
+        probabilities and retains the sampled fraction within the grid.
 
     Returns
     -------
@@ -271,117 +314,52 @@ def build_relative_hist_irf(nf_response: NFResponse,
     nulambda_axis, ei_axis, epsilon_axis, phi_axis, theta_axis, zeta_axis = (
         axes[label] for label in _EXPECTED_LABELS)
 
-    npix = nulambda_axis.nbins
-    nEi = ei_axis.nbins
-    nEps = epsilon_axis.nbins
-    nZeta = zeta_axis.nbins
+    if calibration_samples < 0 or grid_batch_size <= 0:
+        raise ValueError("calibration_samples must be nonnegative and grid_batch_size positive")
 
-    pol_convention = zeta_axis.convention
-
-    # Photon directions (spacecraft frame) for every NuLambda pixel, and
-    # their (lon, colatitude) in radians -- colatitude because that is the
-    # convention UnpolarizedNFFarFieldInstrumentResponseFunction._get_context
-    # / ._get_source use internally (lat -> -lat + pi/2).
-    nulambda_dir = nulambda_axis.pix2skycoord(np.arange(npix))
-    nulambda_lon_rad = nulambda_dir.lon.rad
-    nulambda_colat_rad = np.pi / 2 - np.clip(nulambda_dir.lat.rad, -np.pi / 2, np.pi / 2)
-
-    ei_centers_keV = _to_value(ei_axis.centers, u.keV)
-    epsilon_centers = _to_value(epsilon_axis.centers)
-    phi_centers_rad = _to_value(phi_axis.centers, u.rad)
-    theta_centers_rad = _to_value(theta_axis.centers, u.rad)
-    zeta_centers_rad = _to_value(zeta_axis.centers, u.rad)
-
-    phase_space_cds = _phase_space_cds(phi_axis, theta_axis, zeta_axis)  # (nPhi, nTheta, nZeta)
-    phase_space_em = _phase_space_em(ei_axis, epsilon_axis)  # (nEi, nEpsilon)
-
-    # (Phi, Theta) pairs with at least one physical Zeta bin. Physicality
-    # (Phi + Theta in [0, pi]) does not depend on Zeta, so this is constant
-    # across the Zeta axis.
-    valid_phi_theta = np.argwhere(np.any(phase_space_cds > 0, axis=-1))
-    n_valid_pairs = len(valid_phi_theta)
-
-    logger.info(f"{n_valid_pairs}/{phi_axis.nbins * theta_axis.nbins} (Phi, Theta) bin pairs are physical; "
-               f"evaluating {n_valid_pairs * npix * nEi * nEps * nZeta:.4g} "
-               f"(NuLambda, Ei, Epsilon, Phi, Theta, Zeta) bins in total.")
-
+    directions = nulambda_axis.pix2skycoord(np.arange(nulambda_axis.nbins))
+    lon = directions.lon.rad
+    colat = np.pi / 2 - directions.lat.rad
+    energies = _to_value(ei_axis.centers, u.keV)
+    edges = [_to_value(epsilon_axis.edges), _to_value(phi_axis.edges, u.rad),
+             _to_value(theta_axis.edges, u.rad), _to_value(zeta_axis.edges, u.rad)]
+    energy_limits, phi_limits = nf_response.measured_bounds
+    bins, phi, geo, az, weights = _angular_nodes(*edges[1:], phi_limits)
     contents = np.zeros(axes.nbins, dtype=dtype)
+    pixels = range(nulambda_axis.nbins)
+    if show_progress:
+        from tqdm.auto import tqdm
+        pixels = tqdm(pixels, desc="Filling relative hist IRF", unit="pixel")
 
-    # Keep a single compute pool alive for every chunked call below, instead
-    # of letting evaluate_effective_area()/evaluate_density() spin up (and
-    # tear down) a temporary one on every call.
     nf_response.init_compute_pool(list(devices))
     try:
-        # --- Step 1: total effective area on the (NuLambda, Ei) grid. It
-        # only depends on those two axes, so it is evaluated once,
-        # independently of the (Epsilon, Phi, Theta, Zeta) loop below. This
-        # is only used to weight the differential response below -- if you
-        # only care about the total effective area, use
-        # build_relative_hist_aeff() instead, which skips the (much more
-        # expensive) Step 2 entirely.
-        tot_aeff = _evaluate_effective_area_grid(
-            nf_response, nulambda_lon_rad, nulambda_colat_rad, ei_centers_keV, grid_batch_size)
-
-        # --- Step 2: differential effective area (density) on the full 6D
-        # grid, restricted to physical (Phi, Theta) pairs, processed in
-        # grid_batch_size-sized chunks so memory use stays bounded
-        # regardless of how large the grid is.
-        inner_shape = (npix, nEi, nEps, nZeta)
-        inner_size = int(np.prod(inner_shape))
-        n_valid = n_valid_pairs * inner_size
-
-        iterator = range(0, n_valid, grid_batch_size)
-        if show_progress:
-            from tqdm.auto import tqdm
-            iterator = tqdm(iterator, total=-(-n_valid // grid_batch_size), desc="Filling relative hist IRF", unit="chunk")
-
-        for start in iterator:
-            end = min(start + grid_batch_size, n_valid)
-
-            lin = np.arange(start, end)
-            iK, ipix, iEi, iEps, iZeta = np.unravel_index(lin, (n_valid_pairs,) + inner_shape)
-            iPhi = valid_phi_theta[iK, 0]
-            iTheta = valid_phi_theta[iK, 1]
-
-            # Photon (context): direction/energy at NuLambda, Ei bin centers.
-            context = torch.stack([
-                torch.as_tensor(nulambda_lon_rad[ipix], dtype=torch.float32),
-                torch.as_tensor(nulambda_colat_rad[ipix], dtype=torch.float32),
-                torch.as_tensor(ei_centers_keV[iEi], dtype=torch.float32),
-            ], dim=1)
-
-            # Event (source): measured energy, kinematic scattering angle,
-            # and scattered direction (psichi) at the bin center.
-            em_keV = ei_centers_keV[iEi] * (1 + epsilon_centers[iEps])
-            phi_kin_rad = phi_centers_rad[iPhi]
-
-            phi_geo_rad = np.clip(phi_centers_rad[iPhi] + theta_centers_rad[iTheta], 0, np.pi)
-            az_rad = zeta_centers_rad[iZeta]
-
-            relcoords = RelativeCDSCoordinates(nulambda_dir[ipix], pol_convention)
-            psichi = relcoords.to_cds(phi_geo_rad, az_rad)
-
-            psichi_lon_rad = psichi.lon.rad
-            psichi_colat_rad = np.pi / 2 - np.clip(psichi.lat.rad, -np.pi / 2, np.pi / 2)
-
-            source = torch.stack([
-                torch.as_tensor(em_keV, dtype=torch.float32),
-                torch.as_tensor(phi_kin_rad, dtype=torch.float32),
-                torch.as_tensor(psichi_lon_rad, dtype=torch.float32),
-                torch.as_tensor(psichi_colat_rad, dtype=torch.float32),
-            ], dim=1)
-
-            density = np.asarray(nf_response.evaluate_density(context, source))
-
-            bin_content = (tot_aeff[ipix, iEi] * density
-                          * phase_space_cds[iPhi, iTheta, iZeta]
-                          * phase_space_em[iEi, iEps])
-
-            contents[ipix, iEi, iEps, iPhi, iTheta, iZeta] = bin_content
+        area = _evaluate_effective_area_grid(nf_response, lon, colat, energies, grid_batch_size)
+        for p in pixels:
+            relative = RelativeCDSCoordinates(directions[p].cartesian.xyz.value, zeta_axis.convention)
+            x, y, z = relative.to_cds(geo, az)
+            angular = (bins, phi, np.arctan2(y, x) % (2 * np.pi), np.arctan2(np.hypot(x, y), z), weights)
+            for j, energy in enumerate(energies):
+                if (area[p, j] == 0 or len(bins) == 0 or
+                        energy * (1 + edges[0][-1]) <= energy_limits[0] or
+                        energy * (1 + edges[0][0]) >= energy_limits[1]):
+                    continue
+                photon = torch.tensor([lon[p], colat[p], energy], dtype=torch.float32)
+                table = _midpoint_slice(nf_response, photon, edges[0], energy_limits, angular,
+                                        contents.shape[3:], grid_batch_size)
+                if calibration_samples:
+                    counts = _sample_marginals(nf_response, photon, relative, edges,
+                                               calibration_samples, grid_batch_size)
+                    if table.sum() == 0:
+                        raise ValueError(f"Zero midpoint support at pixel {p}, Ei={energy} keV")
+                    try:
+                        _calibrate_slice(table, counts, calibration_samples)
+                    except (ValueError, RuntimeError) as exc:
+                        raise ValueError(f"Calibration at pixel {p}, Ei={energy} keV: {exc}") from exc
+                contents[p, j] = area[p, j] * table
     finally:
         nf_response.shutdown_compute_pool()
 
-    hist = Histogram(axes, contents=contents, unit=u.cm * u.cm)
+    hist = Histogram(axes, contents=contents, unit=u.cm * u.cm, copy_contents=False)
 
     output_path = Path(output_path)
     hist.write(str(output_path), name="IRF", overwrite=overwrite)
@@ -475,118 +453,59 @@ def build_relative_hist_aeff(nf_response: NFResponse,
     return output_path
 
 
-if __name__ == "__main__":
-
-    logging.basicConfig(level=logging.INFO)
-
+def main():
     from cosipy.util import fetch_wasabi_file
 
-    data_path = Path("./")
+    parser = argparse.ArgumentParser(description="Build a relative histogram IRF from an unpolarized NN.")
+    parser.add_argument("--model", type=Path, help="Local NF checkpoint (default: fetch the DC4 model)")
+    parser.add_argument("--template", type=Path, help="Local histogram with IRF axes (default: fetch the example)")
+    parser.add_argument("--output", type=Path, default=Path("relative_hist_irf_from_nf_response.h5"))
+    parser.add_argument("--ei-edges", nargs="+", type=float, help="Incident energy edges in keV (log axis)")
+    parser.add_argument("--epsilon-edges", nargs="+", type=float, help="Fractional measured-energy error edges")
+    parser.add_argument("--calibrate", action="store_true", help="Match the four measured-axis projections")
+    parser.add_argument("--calibration-samples", type=int, default=8192,
+                        help="Joint NN draws per photon energy and direction with --calibrate (default: 8192)")
+    parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu",
+                        help="Use CPU or all visible CUDA devices")
+    parser.add_argument("--aeff-only", action="store_true", help="Write only the finer total-effective-area grid")
+    args = parser.parse_args()
+    if any(path is not None and path.resolve() == args.output.resolve()
+           for path in (args.model, args.template)):
+        parser.error("Choose an output path distinct from the input files")
+    if args.calibrate and (args.calibration_samples <= 0 or args.aeff_only):
+        parser.error("--calibrate requires a positive sample count and a full IRF build")
+    devices = ["cpu"] if args.device == "cpu" else [f"cuda:{i}" for i in range(torch.cuda.device_count())]
+    if not devices:
+        parser.error("--device cuda requires at least one visible GPU")
+    if args.model is None:
+        args.model = Path("unpolarized_nfresponse_v1-01.pt")
+        fetch_wasabi_file("COSI-SMEX/DC4/Data/Responses/unpolarized_nfresponse_v1-01.pt",
+                          output=str(args.model), checksum="bf2d0c16eac5954fb56489480c2602ca")
 
-    # NF response
-    nf_response_path = data_path / "unpolarized_nfresponse_v1-01.pt"
-    fetch_wasabi_file('COSI-SMEX/DC4/Data/Responses/unpolarized_nfresponse_v1-01.pt',
-                      output=str(nf_response_path),
-                      checksum='bf2d0c16eac5954fb56489480c2602ca')
+    response = NFResponse(path_to_model=args.model, devices=devices, area_compile_mode=None,
+                          density_compile_mode=None, density_batch_size=8192, show_progress=False)
+    if not args.aeff_only:
+        if args.template is None:
+            args.template = Path("ResponseContinuum.area.relative.nonsparse.h5")
+            fetch_wasabi_file("COSI-SMEX/develop/Data/Responses/ResponseContinuum.area.relative.nonsparse.h5.zip",
+                              output=str(args.template) + ".zip", unzip=True,
+                              checksum="7c082917a3bcb22d6f7116b0a6831007")
+        axes = axes_from_h5_template(args.template)
+        replacement = {}
+        if args.ei_edges is not None:
+            replacement["Ei"] = Axis(np.array(args.ei_edges) * u.keV, label="Ei", scale="log")
+        if args.epsilon_edges is not None:
+            replacement["Epsilon"] = Axis(args.epsilon_edges, label="Epsilon")
+        axes = Axes([replacement.get(label, axes[label]) for label in _EXPECTED_LABELS])
+        build_relative_hist_irf(response, axes, args.output, devices=devices, overwrite=True,
+                                calibration_samples=args.calibration_samples if args.calibrate else 0)
 
-    nf_response = NFResponse(
-        path_to_model=nf_response_path,
-        area_batch_size=300_000,
-        density_batch_size=100_000,
-        devices=["cpu"],
-        area_compile_mode=None,
-        density_compile_mode=None,
-        show_progress=True)
+    area_sky = HealpixAxis(nside=32, scheme="ring", coordsys=SpacecraftFrame(), label="NuLambda")
+    area_energy = Axis(np.geomspace(50, 10000, 41) * u.keV, label="Ei", scale="log")
+    build_relative_hist_aeff(response, area_sky, area_energy, args.output, devices=devices, overwrite=True)
+    print(f"Wrote {args.output}")
 
-    # --- Option A: reuse the axes of an existing histogram-based response file ---
-    template_zip_path = data_path / "ResponseContinuum.area.relative.nonsparse.h5.zip"
-    template_path = data_path / "ResponseContinuum.area.relative.nonsparse.h5"
-    fetch_wasabi_file('COSI-SMEX/develop/Data/Responses/ResponseContinuum.area.relative.nonsparse.h5.zip',
-                      output=str(template_zip_path),
-                      unzip=True,
-                      checksum='7c082917a3bcb22d6f7116b0a6831007')
 
-    axes = axes_from_h5_template(template_path)
-
-    # --- Option B: build a custom (typically coarser) grid instead ---
-    # import astropy.units as u
-    # from histpy import Axis, Axes, HealpixAxis
-    # from scoords import SpacecraftFrame
-    # from cosipy.polarization import PolarizationAxis, StereographicConvention
-    #
-    # axes = Axes([
-    #     HealpixAxis(nside=8, scheme='ring', coordsys=SpacecraftFrame(), label='NuLambda'),
-    #     Axis(np.geomspace(100, 10000, 11) * u.keV, label='Ei', scale='log'),
-    #     Axis(np.linspace(-1, 1, 21), label='Epsilon'),
-    #     Axis(np.linspace(0, 180, 31) * u.deg, label='Phi'),
-    #     Axis(np.linspace(-180, 180, 31) * u.deg, label='Theta'),
-    #     PolarizationAxis(np.linspace(0, 360, 31) * u.deg, convention=StereographicConvention(), label='Zeta'),
-    # ])
-
-    # --- aeff options ---
-    # Use a separate (here, finer) NuLambda/Ei grid for the total effective
-    # area than the one used for the full differential response, since
-    # build_relative_hist_aeff() is much cheaper (no density model calls) --
-    # otherwise the irf's own NuLambda/Ei axes are reused, matching the
-    # default IRFRelativeHistUnpolarized behavior when no aeff is given.
-    USE_SEPARATE_AEFF_GRID = True
-
-    # Only build the total effective area, skipping the full 6D
-    # differential response entirely (e.g. for a quick look, or if you
-    # already have the differential response from elsewhere).
-    AEFF_ONLY = False
-
-    irf_output_path = data_path / "relative_hist_irf_from_nf_response.h5"
-
-    if USE_SEPARATE_AEFF_GRID or AEFF_ONLY:
-        if USE_SEPARATE_AEFF_GRID:
-            aeff_nulambda_axis = HealpixAxis(nside=32, scheme='ring', coordsys=SpacecraftFrame(), label='NuLambda')
-            aeff_ei_axis = Axis(np.geomspace(50, 10000, 41) * u.keV, label='Ei', scale='log')
-        else:
-            aeff_nulambda_axis = axes['NuLambda']
-            aeff_ei_axis = axes['Ei']
-
-        # Write into the same file build_relative_hist_irf() below writes
-        # its "IRF" group to (or, in AEFF_ONLY mode, its own dedicated
-        # file, since there will be no "IRF" group at all), so
-        # IRFRelativeHistUnpolarized.from_h5() picks it up automatically.
-        aeff_output_path = (data_path / "relative_hist_aeff_from_nf_response.h5") if AEFF_ONLY else irf_output_path
-
-        aeff_path = build_relative_hist_aeff(
-            nf_response,
-            aeff_nulambda_axis,
-            aeff_ei_axis,
-            output_path=aeff_output_path,
-            devices=["cpu"],
-            grid_batch_size=200_000,
-            overwrite=True)
-
-        print(f"Wrote {aeff_path}")
-
-    if AEFF_ONLY:
-        import sys
-        sys.exit(0)
-
-    output_path = build_relative_hist_irf(
-        nf_response,
-        axes,
-        output_path=irf_output_path,
-        devices=["cpu"],
-        grid_batch_size=200_000,
-        overwrite=True)
-
-    print(f"Wrote {output_path}")
-
-    # Sanity check: load it back (from_h5() picks up the "AEFF" group
-    # automatically, if one was written above) and compare against the NF
-    # response directly
-    from cosipy.response.relative_irf_hist import IRFRelativeHistUnpolarized
-    from cosipy.response.ml.nf_instrument_response_function import UnpolarizedNFFarFieldInstrumentResponseFunction
-    from cosipy.response.photon_types import PhotonWithDirectionAndEnergyInSCFrame
-
-    hist_irf = IRFRelativeHistUnpolarized.from_h5(output_path)
-    nf_irf = UnpolarizedNFFarFieldInstrumentResponseFunction(nf_response)
-
-    test_photon = PhotonWithDirectionAndEnergyInSCFrame(0.3, 0.2, 511)
-    print("Effective area (hist):", hist_irf.effective_area_cm2(test_photon))
-    print("Effective area (NF):  ", nf_irf.effective_area_cm2(test_photon))
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    main()
