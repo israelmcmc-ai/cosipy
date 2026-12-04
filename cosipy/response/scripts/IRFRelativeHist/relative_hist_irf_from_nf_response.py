@@ -22,8 +22,10 @@ area. Interior bins retain the midpoint approximation.
 
 With --calibrate, draw joint NN events at each (NuLambda, Ei) center and
 iteratively scale the four measured-axis marginals of the midpoint table.
-A measured-axis bin with no calibration draws gets zero mass. The targets
-apply to cell masses before any downstream density interpolation.
+On each axis, an empty sample bin keeps its normalized midpoint probability
+if the midpoint predicts fewer than one in-grid draw. All other bins share
+the remaining probability in proportion to their observed counts.
+The targets apply to cell masses before any downstream density interpolation.
 
 The grid is defined by the axes of a template HDF5 histogram. The command
 line can replace its Ei and Epsilon edges. The Python entry point also
@@ -197,8 +199,18 @@ def _calibrate_slice(table, counts, samples):
     if retained == 0:
         raise ValueError("No calibration draws landed in the grid; increase calibration_samples")
     table /= table.sum()
-    targets = [c / retained for c in counts]
     axes = [tuple(j for j in range(4) if j != i) for i in range(4)]
+    # Set all targets from the original midpoint table, before the first sweep.
+    targets = []
+    for i, (ax, observed) in enumerate(zip(axes, counts)):
+        target = table.sum(axis=ax)
+        if np.any((target == 0) & (observed > 0)):
+            raise ValueError(f"NN samples hit an unsupported {_EXPECTED_LABELS[i+2]} bin")
+        keep_midpoint = (target * retained < 1) & (observed == 0)
+        adjustable = ~keep_midpoint
+        target[adjustable] = target[adjustable].sum() * (observed[adjustable] / retained)
+        targets.append(target)
+
     for _ in range(1000):
         for i, (ax, target) in enumerate(zip(axes, targets)):
             marginal = table.sum(axis=ax)
@@ -296,8 +308,8 @@ def build_relative_hist_irf(nf_response: NFResponse,
     calibration_samples : int, optional
         Number of joint NN draws per incident direction and energy. Zero
         (default) keeps the boundary-corrected midpoint fill. A positive
-        number matches the four measured marginals to their empirical bin
-        probabilities and retains the sampled fraction within the grid.
+        number calibrates the four measured marginals using the one-expected-draw
+        threshold above and retains the sampled fraction within the grid.
 
     Returns
     -------

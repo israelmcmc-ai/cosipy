@@ -49,10 +49,11 @@ def test_write_bounded_irf(tmp_path, calibrate):
         arm = np.array([-.1, .2, .1, -.2])
         # Last event lies outside the target Zeta grid. The third event wraps to 220 degrees.
         x, y, z = rel.to_cds(phi + arm, np.deg2rad([20, 130, -140, -35]))
-        return np.column_stack(([120, 180, 220, 180], phi, np.arctan2(y, x), np.arctan2(np.hypot(x, y), z)))
+        events = np.column_stack(([120, 180, 220, 180], phi, np.arctan2(y, x), np.arctan2(np.hypot(x, y), z)))
+        return events[np.arange(len(ctx)) % 4]
     response.sample_density.side_effect = sample
-    path = build_relative_hist_irf(response, axes, tmp_path / "irf.h5", grid_batch_size=17,
-                                   show_progress=False, calibration_samples=4 if calibrate else 0)
+    path = build_relative_hist_irf(response, axes, tmp_path / "irf.h5", grid_batch_size=64,
+                                   show_progress=False, calibration_samples=256 if calibrate else 0)
     values = Histogram.open(path, "IRF").contents.to_value(u.cm**2)
     assert np.all(values[:, :, [0, -1]] == 0)  # measured-energy cuts
     assert np.all(values[:, :, :, 0, 0] == 0)  # phi + ARM < 0
@@ -82,3 +83,21 @@ def test_calibration_of_correlated_marginals():
     table[2] = 0
     with pytest.raises(ValueError, match="unsupported Epsilon bin"):
         _calibrate_slice(table, counts, 100)
+
+
+@pytest.mark.parametrize("observed, expected", [
+    # One rare bin has one draw; the other has none.
+    ([0, 1, 0, 0, 3, 4], [0, 31/256, 1/32, 0, 93/256, 31/64]),
+    # Both rare bins have zero draws; reserve their combined mass.
+    ([0, 0, 0, 2, 2, 4], [0, 1/32, 1/32, 15/64, 15/64, 15/32]),
+])
+def test_only_empty_subcount_marginals_keep_midpoint(observed, expected):
+    # Eight of 64 draws are in-grid. Midpoint expectations on epsilon are
+    # 0, 1/4, 1/4, 1, 5/2 and 4 draws. The correlated angular projection also
+    # changes during calibration.
+    midpoint = np.array([0, 1/32, 1/32, 1/8, 5/16, 1/2])
+    phi_fraction = np.array([.5, .75, .25, .5, .75, .25])
+    table = np.column_stack((midpoint * phi_fraction, midpoint * (1 - phi_fraction)))[:, :, None, None]
+    _calibrate_slice(table, [np.array(observed), np.array([6, 2]), np.array([8]), np.array([8])], 64)
+    np.testing.assert_allclose(table.sum(axis=(1, 2, 3)), np.array(expected) * (8/64), atol=1e-9)
+    np.testing.assert_allclose(table.sum(axis=(0, 2, 3)), np.array([6, 2]) / 64)
