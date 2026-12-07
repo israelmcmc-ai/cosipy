@@ -24,6 +24,32 @@ export OMP_NUM_THREADS=1
 # Publish the result after both IRF and AEFF are complete.
 workdir=$(mktemp -d -- "$(dirname -- "$3")/.nf-hist-XXXXXX")
 trap 'rm -rf -- "$workdir"' EXIT
+# Some sphericart releases open libcudart.so and libnvrtc.so by name,
+# whereas NVIDIA's CUDA 12 Python wheels ship only versioned libraries.
+# Make job-local aliases for the active PyTorch runtime.
+site_lib=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+cuda_major=$(python -c 'import torch; print((torch.version.cuda or "cpu").split(".")[0])')
+for library in "$site_lib/nvidia/cuda_runtime/lib/libcudart.so.$cuda_major" \
+               "$site_lib/nvidia/cuda_nvrtc/lib/libnvrtc.so.$cuda_major"; do
+    if [[ -f $library ]]; then
+        name=${library##*/}
+        ln -s -- "$library" "$workdir/${name%.*}"
+        export LD_LIBRARY_PATH="${library%/*}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+done
+export LD_LIBRARY_PATH="$workdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+# Exercise the effective-area dependency before starting the worker pool.
+srun --ntasks=1 python - <<'PYGPU'
+import torch
+from sphericart.torch import SphericalHarmonics
+
+xyz = torch.ones((1, 3), device="cuda")
+SphericalHarmonics(1)(xyz)
+torch.cuda.synchronize()
+print("sphericart GPU check passed on", torch.cuda.get_device_name())
+PYGPU
+
 srun --ntasks=1 python -m cosipy.response.scripts.IRFRelativeHist.relative_hist_irf_from_nf_response \
     --device cuda --model "$1" --template "$2" --output "$workdir/response.h5" \
     --calibrate --calibration-samples "${CALIBRATION_SAMPLES:-8192}" \
