@@ -244,12 +244,33 @@ class IRFRelativeHistUnpolarized(FarFieldSpectralInstrumentResponseFunctionInter
         if it falls in any of them. For AND semantics, pass a single
         pre-intersected ``EnergySelector`` (e.g. ``sel1.intersect(sel2)``)
         instead of a tuple. Defaults to ``None`` (no cut).
+    first_hit_threshold : astropy.units.Quantity, optional
+        Minimum energy deposited in the first interaction (e.g. ``20 keV``).
+        Compton kinematics then require ``Phi >= phi_min(Em)``, with
+        ``cos(phi_min) = 1 - m_e c^2 (1 / (Em - E1) - 1 / Em)``. The binned
+        response does not resolve this sharp edge (the interpolation spreads
+        the density below it), so the event probability is set to zero for
+        ``Phi < phi_min(Em)`` and renormalized per photon to integrate to one
+        again: the effective area is unchanged and the probability below the
+        edge is redistributed over the rest of the data space. The fraction
+        below the edge, needed for the renormalization and the selections, is
+        computed from the same interpolant: a cumulative table in ``Phi`` per
+        (``NuLambda``, ``Ei``, ``Epsilon`` center), integrated over
+        ``Epsilon`` with Gauss-Legendre nodes between the knots of its hats.
+        Defaults to ``None`` (no threshold).
     """
 
     event_data_type = EmCDSEventDataInSCFrameInterface
     photon_list_type = PhotonListWithDirectionAndEnergyInSCFrameInterface
 
     _CDS_SUBDIVISIONS = 32
+
+    # Phi sub-bins per bin of the cumulative table and Gauss-Legendre nodes per
+    # Epsilon segment used for the probability below a first-hit threshold
+    _THRESHOLD_PHI_SUBDIVISIONS = 8
+    _THRESHOLD_EPSILON_NODES = 3
+
+    _ELECTRON_MASS_KEV = 510.99895
 
     # interp() fill_value per axis: NuLambda, Ei, Epsilon, Phi, Theta, Zeta
     _FILL_VALUE = [None, None, 0, None, None, 'periodic']
@@ -260,7 +281,8 @@ class IRFRelativeHistUnpolarized(FarFieldSpectralInstrumentResponseFunctionInter
                  copy = True,
                  nthreads = 1,
                  npoints_parallel_thresh = 1000,
-                 selections: Union[EventSelectorInterface, Tuple[EventSelectorInterface, ...]] = None):
+                 selections: Union[EventSelectorInterface, Tuple[EventSelectorInterface, ...]] = None,
+                 first_hit_threshold: Quantity = None):
         """
         Validate the input histogram(s), standardize their axis units,
         and pre-compute the total effective area and the normalized event
@@ -289,6 +311,8 @@ class IRFRelativeHistUnpolarized(FarFieldSpectralInstrumentResponseFunctionInter
             class docstring.
         selections : cosipy.event_selection.EnergySelector or tuple thereof, optional
             Measured-energy cut(s). See the class docstring.
+        first_hit_threshold : astropy.units.Quantity, optional
+            Minimum energy of the first interaction. See the class docstring.
 
         Raises
         ------
@@ -405,6 +429,11 @@ class IRFRelativeHistUnpolarized(FarFieldSpectralInstrumentResponseFunctionInter
         self._selection_ranges = (None if combined_selector is None
                                   else np.asarray(combined_selector.energy_ranges_keV, dtype=float))
 
+        self._first_hit_threshold_keV = None
+        if first_hit_threshold is not None:
+            self._first_hit_threshold_keV = float(u.Quantity(first_hit_threshold).to_value(u.keV))
+            self._phi_cumulative_edges, self._phi_cumulative = self._phi_cumulative_table(irf)
+
         # Extra params
         self._nthreads = nthreads
         self._npoints_parallel_thresh = npoints_parallel_thresh
@@ -449,15 +478,8 @@ class IRFRelativeHistUnpolarized(FarFieldSpectralInstrumentResponseFunctionInter
         axes = density.axes
         nsub = IRFRelativeHistUnpolarized._CDS_SUBDIVISIONS
 
-        def sub_bins(axis):
-            edges = np.asarray(axis.edges, dtype=float)
-            sub_edges = np.concatenate([np.linspace(lo, hi, nsub + 1)[:-1]
-                                        for lo, hi in zip(edges[:-1], edges[1:])] + [edges[-1:]])
-            hats = _Hats(axis, 'clamp')(0.5 * (sub_edges[1:] + sub_edges[:-1]))
-            return sub_edges, hats
-
-        phi_edges, phi_hats = sub_bins(axes['Phi'])
-        theta_edges, theta_hats = sub_bins(axes['Theta'])
+        phi_edges, phi_hats = IRFRelativeHistUnpolarized._sub_bins(axes['Phi'], nsub)
+        theta_edges, theta_hats = IRFRelativeHistUnpolarized._sub_bins(axes['Theta'], nsub)
         phi_mesh, theta_mesh = np.meshgrid(phi_edges, theta_edges, indexing='ij')
 
         # Phase space per unit Zeta of each (Phi, Theta) sub-bin
@@ -470,6 +492,150 @@ class IRFRelativeHistUnpolarized(FarFieldSpectralInstrumentResponseFunctionInter
         weights = np.einsum('ab,aj,bk->jk', phase_space, phi_hats, theta_hats)[:, :, None] * zeta_integrals
 
         return np.array([np.einsum('eijkl,jkl->ei', d, weights) for d in density.contents])
+
+    @staticmethod
+    def _sub_bins(axis: Axis, nsub: int):
+        """
+        Each bin of ``axis`` split in ``nsub`` sub-bins: their edges, and the
+        (clamped) hats of the bin centers at the sub-bin centers.
+        """
+
+        edges = np.asarray(axis.edges, dtype=float)
+        sub_edges = np.concatenate([np.linspace(lo, hi, nsub + 1)[:-1]
+                                    for lo, hi in zip(edges[:-1], edges[1:])] + [edges[-1:]])
+        hats = _Hats(axis, 'clamp')(0.5 * (sub_edges[1:] + sub_edges[:-1]))
+
+        return sub_edges, hats
+
+    @classmethod
+    def _phi_cumulative_table(cls, density: Histogram):
+        """
+        Integral of the normalized ``density`` as evaluated by ``interp()`` over
+        ``Theta``, ``Zeta`` and ``Phi`` from 0 to each ``Phi`` sub-bin edge, with
+        the true measure, per (``NuLambda``, ``Ei``, ``Epsilon`` center).
+
+        Each ``Phi`` bin is split in ``_THRESHOLD_PHI_SUBDIVISIONS`` sub-bins and
+        ``Theta`` in ``_CDS_SUBDIVISIONS``, as in :meth:`_cds_marginal`, so the
+        value at the upper edge is the ``Epsilon`` marginal.
+
+        Returns
+        -------
+        phi_edges : numpy.ndarray
+            The ``Phi`` sub-bin edges (rad).
+        table : numpy.ndarray, shape (nNuLambda, nEi, nEpsilon, len(phi_edges)), float32
+        """
+
+        axes = density.axes
+        phi_edges, phi_hats = cls._sub_bins(axes['Phi'], cls._THRESHOLD_PHI_SUBDIVISIONS)
+        theta_edges, theta_hats = cls._sub_bins(axes['Theta'], cls._CDS_SUBDIVISIONS)
+        phi_mesh, theta_mesh = np.meshgrid(phi_edges, theta_edges, indexing='ij')
+
+        phase_space = RelativeCDSCoordinates.get_relative_cds_phase_space(
+            phi_mesh[:-1, :-1], phi_mesh[1:, :-1], theta_mesh[:-1, :-1], theta_mesh[:-1, 1:],
+            np.zeros_like(phi_mesh[:-1, :-1]), np.ones_like(phi_mesh[:-1, :-1]))
+        phase_space = np.nan_to_num(np.asarray(phase_space, dtype=float))
+
+        # Weight of each Theta center within each Phi sub-bin
+        theta_weights = phase_space @ theta_hats
+        zeta_integrals = _Hats(axes['Zeta'], 'periodic').integrals()
+
+        table = np.zeros((axes['NuLambda'].nbins, axes['Ei'].nbins, axes['Epsilon'].nbins, phi_edges.size),
+                         dtype=np.float32)
+        for pixel, d in enumerate(density.contents):
+            per_sub_bin = np.einsum('iejk,aj,ak->iea', d @ zeta_integrals, phi_hats, theta_weights)
+            table[pixel, :, :, 1:] = np.cumsum(per_sub_bin, axis=-1)
+
+        return phi_edges, table
+
+    def _min_phi_rad(self, energy_keV: np.ndarray) -> np.ndarray:
+        """
+        Minimum kinematic ``Phi`` of an event with measured energy ``energy_keV``
+        whose first interaction deposits at least the first-hit threshold, or pi
+        if there is none.
+        """
+
+        e1 = self._first_hit_threshold_keV
+        energy_keV = np.asarray(energy_keV, dtype=float)
+        e2 = np.where(energy_keV > e1, energy_keV - e1, np.nan)
+        cos = 1 - self._ELECTRON_MASS_KEV * (1 / e2 - 1 / energy_keV)
+
+        return np.where(np.isnan(cos), np.pi, np.arccos(np.clip(np.nan_to_num(cos, nan=-1.), -1, 1)))
+
+    def _below_threshold(self, photons: PhotonListWithDirectionAndEnergyInSCFrameInterface,
+                         selected: bool = True, chunk_size: int = 20000):
+        """
+        Fraction of the interpolated event probability of each photon with
+        ``Phi`` below the first-hit edge, over all ``Em`` and over the
+        selected ``Em`` (None without selections, or if not ``selected``).
+        Same ``NuLambda`` and ``Ei`` weights as the density. ``Epsilon`` is
+        integrated with Gauss-Legendre nodes between the knots of its hats
+        and the cut boundaries.
+        """
+
+        photon_lon_rad, photon_lat_rad, energy_keV = self._photon_list_to_raw_values(photons)
+        energy_keV = np.clip(energy_keV, 1e-10, None)
+        axes = self._event_prob.axes
+        hats = self._epsilon_hats
+        knots = hats.knots
+        edges = self._phi_cumulative_edges
+        gl_x, gl_w = np.polynomial.legendre.leggauss(self._THRESHOLD_EPSILON_NODES)
+        ranges = None if self._selection_ranges is None or not selected else self._selection_ranges
+
+        below_all = np.zeros(len(energy_keV))
+        below_selected = None if ranges is None else np.zeros(len(energy_keV))
+
+        for start in range(0, len(energy_keV), chunk_size):
+            chunk = slice(start, start + chunk_size)
+            energy = energy_keV[chunk]
+            n = energy.size
+            photon_dir = UnitSphericalRepresentation(lon=Quantity(photon_lon_rad[chunk], 'rad', copy=False),
+                                                     lat=Quantity(photon_lat_rad[chunk], 'rad', copy=False))
+            pix, wpix = axes['NuLambda'].interp_weights(photon_dir)
+            ei_bins, wei = axes['Ei'].interp_weights(energy)
+
+            # Segments between the knots and the cut boundaries, so each is entirely in or out of the cut
+            points = np.broadcast_to(knots, (n, knots.size))
+            if ranges is not None:
+                cuts = np.clip(ranges.ravel()[None, :] / energy[:, None] - 1, knots[0], knots[-1])
+                points = np.concatenate([points, cuts], axis=1)
+            points = np.sort(points, axis=1)
+            lo, hi = points[:, :-1, None], points[:, 1:, None]
+            nodes = (0.5 * (lo + hi) + 0.5 * (hi - lo) * gl_x).reshape(n, -1)
+            weights = (0.5 * (hi - lo) * gl_w).reshape(n, -1)
+
+            # The (at most two) hats that are nonzero at each node
+            segment = np.clip(np.searchsorted(knots, nodes, side='right') - 1, 0, knots.size - 2)
+            t = (nodes - knots[segment]) / np.diff(knots)[segment]
+            hat_index = np.clip(np.stack([segment - 1, segment], axis=-1), 0, hats.values.shape[1] - 1)
+            hat_values = ((1 - t)[..., None] * np.take_along_axis(hats.values[segment], hat_index, -1)
+                          + t[..., None] * np.take_along_axis(hats.values[segment + 1], hat_index, -1))
+            hat_values[..., 1] *= hat_index[..., 1] != hat_index[..., 0]
+
+            measured = energy[:, None] * (1 + nodes)
+            min_phi = np.clip(self._min_phi_rad(measured), edges[0], edges[-1])
+            i0 = np.clip(np.searchsorted(edges, min_phi, side='right') - 1, 0, edges.size - 2)
+            f = ((min_phi - edges[i0]) / (edges[i0 + 1] - edges[i0]))[..., None]
+
+            inside = None
+            if ranges is not None:
+                mid = energy[:, None] * (1 + 0.5 * (lo + hi)[..., 0])
+                inside = np.zeros(mid.shape, bool)
+                for r_lo, r_hi in ranges:
+                    inside |= (mid >= r_lo) & (mid <= r_hi)
+                inside = np.repeat(inside, gl_x.size, axis=1)
+
+            for p, w_p in zip(pix, wpix):
+                for k, w_k in zip(ei_bins, wei):
+                    index = (np.asarray(p)[:, None, None], np.asarray(k)[:, None, None], hat_index)
+                    value = ((1 - f) * self._phi_cumulative[index + (i0[..., None],)]
+                             + f * self._phi_cumulative[index + (i0[..., None] + 1,)])
+                    per_node = weights * np.sum(value * hat_values, axis=-1)
+                    w = (np.asarray(w_p) * np.asarray(w_k))[:, None]
+                    below_all[chunk] += np.sum(w * per_node, axis=1)
+                    if inside is not None:
+                        below_selected[chunk] += np.sum(w * per_node * inside, axis=1)
+
+        return below_all, below_selected
 
     @staticmethod
     def _warn_empty_slices(integral: np.ndarray, ei_axis: Axis):
@@ -494,7 +660,9 @@ class IRFRelativeHistUnpolarized(FarFieldSpectralInstrumentResponseFunctionInter
         ``Em`` inside the selections, using the same ``NuLambda`` and ``Ei``
         interpolation weights as the density and the exact integral of the
         ``Epsilon`` hats over the cut, so it is consistent with the density.
-        Zero for photons outside the ``Ei`` axis.
+        With a ``first_hit_threshold``, the probability below the edge is
+        excluded and the rest renormalized, as in the density. Zero for
+        photons outside the ``Ei`` axis.
         """
 
         photon_lon_rad, photon_lat_rad, energy_keV = self._photon_list_to_raw_values(photons)
@@ -516,6 +684,11 @@ class IRFRelativeHistUnpolarized(FarFieldSpectralInstrumentResponseFunctionInter
         for p, w_p in zip(pix, wpix):
             for k, w_k in zip(ei_bins, wei):
                 fraction += w_p * w_k * np.einsum('ni,ni->n', self._epsilon_marginal[p, k], hat_cut)
+
+        if self._first_hit_threshold_keV is not None:
+            below_all, below_selected = self._below_threshold(photons)
+            kept = 1 - below_all
+            fraction = np.divide(fraction - below_selected, kept, out=np.zeros_like(fraction), where=kept > 0)
 
         return np.where(self._in_ei_range(self._event_prob, energy_keV), fraction, 0.0)
 
@@ -818,7 +991,9 @@ class IRFRelativeHistUnpolarized(FarFieldSpectralInstrumentResponseFunctionInter
           source direction, in radians, expressed in the stored
           polarization convention.
 
-        It is zero where ``Ei`` is outside the range of its axis.
+        It is zero where ``Ei`` is outside the range of its axis. With a
+        ``first_hit_threshold``, it is zero below the kinematic edge and
+        divided by the fraction of the photon's probability above it.
         """
 
         photon_lon_rad, photon_lat_rad, photon_energy_keV = self._photon_list_to_raw_values(photons)
@@ -863,6 +1038,11 @@ class IRFRelativeHistUnpolarized(FarFieldSpectralInstrumentResponseFunctionInter
                                                 (photon_lon_rad, photon_lat_rad, photon_energy_keV,
                                                  epsilon, phi_kin_rad, theta_rad, zeta_rad),
                                                 fill_value=self._FILL_VALUE, extrapolate=True)) / photon_energy_keV
+
+        if self._first_hit_threshold_keV is not None:
+            kept = 1 - self._below_threshold(photons, selected=False)[0]
+            allowed = (phi_kin_rad >= self._min_phi_rad(measured_energy_keV)) & (kept > 0)
+            prob = np.divide(prob, kept, out=np.zeros_like(prob), where=allowed)
 
         return np.where(self._in_ei_range(self._event_prob, photon_energy_keV), prob, 0.0)
 

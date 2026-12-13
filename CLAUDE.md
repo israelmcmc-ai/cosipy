@@ -196,6 +196,22 @@ if it's blocked, say so and validate with synthetic histograms.
   (`irf_mode` = `hist_simple` / `hist_nn` / `nn`). The normalization is
   validated on the real file in `validation/irf_normalization/`.
 
+### First-hit threshold (`first_hit_threshold=20*u.keV`)
+
+- Compton kinematics with a first deposit >= E1 require `phi >= phi_min(Em)`,
+  `cos(phi_min) = 1 - m_e (1/(Em - E1) - 1/Em)`. The 10 deg Phi bins of the hist
+  responses spread the density ~25 deg below that edge (v5: 6.4% of the 200-300 keV
+  Crab probability vs 0.7% in the DC4 Crab), which biased the 3 h Crab flux low by
+  ~3x at 200-300 keV in a fit with the hist background (scratch repo
+  `hist-bkg-studies`, studies I-K).
+- With the option, `_interp_event_prob` is zero below the edge and divided by
+  `1 - below(photon)`, so the area is unchanged; `_selected_fraction` becomes
+  `(f - below_in_cut) / (1 - below)`. `below` comes from `_phi_cumulative` (the
+  normalized density integrated over Theta, Zeta and Phi up to each of 8 sub-bins
+  per Phi bin, per (NuLambda, Ei, Epsilon center), float32, ~250 MB for v5) and
+  Gauss-Legendre in Epsilon between the hat knots and the cut boundaries (the cut
+  indicator inside a segment was off by ~4%). Converged to ~0.1%; ~60 us/photon.
+
 ### Energy selections (`selections=EnergySelector(...)`)
 
 - A tuple of selectors is OR'd via `EnergySelector.union`. `EnergySelector`

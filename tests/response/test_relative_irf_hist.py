@@ -946,3 +946,101 @@ class TestZetaPeriodic:
 
         assert prob[1] != pytest.approx(prob[2])
         assert prob[0] == pytest.approx(0.5 * (prob[1] + prob[2]), rel=1e-4)
+
+
+def _min_phi(energy, e1):
+    cos = 1 - 510.99895 * (1 / (energy - e1) - 1 / energy)
+    return np.where(energy > e1, np.arccos(np.clip(cos, -1, 1)), np.pi)
+
+
+class TestFirstHitThreshold:
+    """With ``first_hit_threshold``, the event probability is zero below the
+    kinematic edge phi_min(Em) and renormalized per photon."""
+
+    E1 = 50.
+
+    @staticmethod
+    def _irf():
+        irf = _make_irf_hist()
+        phi = irf.axes['Phi'].centers.to_value(u.rad)[:, None]
+        theta = irf.axes['Theta'].centers.to_value(u.rad)[None, :]
+        physical = (phi + theta > 0) & (phi + theta < np.pi)
+        return Histogram(irf.axes, contents=irf.contents * physical[None, None, None, :, :, None], unit=u.cm * u.cm)
+
+    def _masked_on_sub_cells(self, model, lon, lat, energy, extra_eps_edges=(), nsub=16):
+        """Unmasked density on sub-cells, and the mask phi >= phi_min(Em) at the sub-cell
+        midpoints. Epsilon is also split finely, since the edge moves with Em. The midpoint
+        rule is not exact at the edge (~0.3%), hence the tolerances."""
+
+        extra_eps_edges = np.concatenate([np.linspace(-0.5, 0.5, 41), np.asarray(extra_eps_edges, dtype=float)])
+
+        density, eps, weight = TestEventProbability._density_on_sub_cells(model, lon, lat, energy,
+                                                                          extra_eps_edges, nsub)
+        mids, _ = TestEventProbability._sub_cells(model, energy, extra_eps_edges, nsub)
+        allowed = mids[1][None, :] >= _min_phi(energy * (1 + mids[0]), self.E1)[:, None]
+        return density, eps, weight, allowed[:, :, None, None]
+
+    def test_unchanged_without_threshold(self):
+        photons, events = _make_photons_and_events(200)
+        a = IRFRelativeHistUnpolarized(self._irf())
+        b = IRFRelativeHistUnpolarized(self._irf(), first_hit_threshold=None)
+        np.testing.assert_array_equal(a._interp_event_prob(photons, events), b._interp_event_prob(photons, events))
+
+    def test_below_fraction_matches_direct_integral(self):
+        model = IRFRelativeHistUnpolarized(self._irf(), first_hit_threshold=self.E1 * u.keV)
+
+        for lon, lat, energy in PHOTONS_AT:
+            density, _, weight, allowed = self._masked_on_sub_cells(model, lon, lat, energy)
+            expected = np.sum(density * weight * ~allowed)
+            photons = _FakePhotonList(np.array([lon]), np.array([lat]), np.array([energy]))
+            below = model._below_threshold(photons)[0][0]
+            assert expected > 0.02
+            assert below == pytest.approx(expected, rel=5e-3)
+
+    def test_zero_below_the_edge_and_renormalized_above(self):
+        unmasked = IRFRelativeHistUnpolarized(self._irf())
+        model = IRFRelativeHistUnpolarized(self._irf(), first_hit_threshold=self.E1 * u.keV)
+        photons, events = _make_photons_and_events(500)
+
+        p0 = unmasked._interp_event_prob(photons, events)
+        p = model._interp_event_prob(photons, events)
+        below = model._below_threshold(photons)[0]
+        allowed = events.scattering_angle_rad >= _min_phi(events.energy_keV, self.E1)
+
+        assert (~allowed).any() and allowed.any()
+        np.testing.assert_array_equal(p[~allowed], 0)
+        np.testing.assert_allclose(p[allowed], p0[allowed] / (1 - below[allowed]), rtol=1e-12)
+
+    def test_integrates_to_one_over_the_data_space(self):
+        model = IRFRelativeHistUnpolarized(self._irf(), first_hit_threshold=self.E1 * u.keV)
+
+        for lon, lat, energy in PHOTONS_AT:
+            # Coarse Epsilon sub-cells here, so a looser tolerance than the other tests
+            assert TestEventProbability._integral_over_data_space(model, lon, lat, energy) == \
+                   pytest.approx(1., rel=1e-2)
+
+    @pytest.mark.parametrize('ranges', [[[150., 400.]], [[160., 190.], [250., 330.]], [[300., 900.]]])
+    def test_selected_area_is_integral_of_differential_area(self, ranges):
+        selections = tuple(EnergySelector(u.Quantity(r, u.keV)) for r in ranges)
+        model = IRFRelativeHistUnpolarized(self._irf(), selections=selections, first_hit_threshold=self.E1 * u.keV)
+
+        for lon, lat, energy in PHOTONS_AT:
+            cuts = [x / energy - 1 for r in ranges for x in r]
+            density, eps, weight, allowed = self._masked_on_sub_cells(model, lon, lat, energy, cuts)
+            photons = _FakePhotonList(np.array([lon]), np.array([lat]), np.array([energy]))
+            below = model._below_threshold(photons, selected=False)[0][0]
+            per_eps = (density * weight * allowed).sum(axis=(1, 2, 3)) / (1 - below)
+            inside = np.zeros(len(eps), bool)
+            for lo, hi in ranges:
+                inside |= (energy * (1 + eps) > lo) & (energy * (1 + eps) < hi)
+
+            unselected = model._effective_area_cm2_unselected(photons)[0]
+            assert 0 < per_eps[inside].sum() < 1
+            assert model._effective_area_cm2(photons)[0] == pytest.approx(unselected * per_eps[inside].sum(),
+                                                                          rel=5e-3)
+
+    def test_full_range_selection_fraction_is_one(self):
+        photons, _ = _make_photons_and_events(300)
+        model = IRFRelativeHistUnpolarized(self._irf(), selections=EnergySelector(u.Quantity([0., 1e9], u.keV)),
+                                           first_hit_threshold=self.E1 * u.keV)
+        np.testing.assert_allclose(model._selected_fraction(photons), 1., rtol=1e-6)
