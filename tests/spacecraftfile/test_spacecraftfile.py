@@ -1,7 +1,7 @@
 import numpy as np
 
 import astropy.units as u
-from astropy.coordinates import SkyCoord
+from astropy.coordinates import CartesianRepresentation, GCRS, SkyCoord
 from astropy.io import fits
 from astropy.time import Time
 
@@ -476,6 +476,33 @@ def test_interp_attitude_slerp():
             expected = Rotation.from_rotvec(t * np.deg2rad(8) * axis) * start
             angle = (Rotation.from_quat(interp.as_quat()) * expected.inv()).magnitude()
             assert angle < 1e-9
+
+
+def test_interp_mixed_repeated_and_changing_samples():
+    from scipy.spatial.transform import Rotation
+    from scoords import Attitude
+
+    start = Time("2026-01-01T00:00:00")
+    times = start + [0, 60, 120] * u.s
+    radius = 6908.0
+    location = GCRS(
+        CartesianRepresentation([radius, radius, 0], [0, 0, radius], [0, 0, 0], unit=u.km),
+        obstime=times,
+    )
+    attitude = Attitude(Rotation.from_rotvec([[0, 0, 0], [0, 0, 0], [0, 0, 0.1]]), frame="icrs")
+    history = SpacecraftHistory(times, attitude, location, [60, 60] * u.s)
+
+    interpolated = history.interp(start + [30, 90] * u.s)
+
+    expected_attitude = Rotation.from_rotvec([[0, 0, 0], [0, 0, 0.05]])
+    np.testing.assert_allclose(
+        interpolated.attitude.rot.as_matrix(), expected_attitude.as_matrix(), atol=1e-12
+    )
+    midpoint = np.sqrt(0.5)
+    expected_position = radius * np.array([[1.0, 0.0, 0.0], [midpoint, midpoint, 0.0]])
+    np.testing.assert_allclose(interpolated.location.cartesian.xyz.to_value(u.km).T, expected_position)
+    visibility = interpolated.get_source_visibility(np.array([-1.0, 0.0, 0.0]))
+    np.testing.assert_array_equal(visibility.to_value(u.s), [0.0])
 
 
 def test_direct_init_no_livetime():

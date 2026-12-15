@@ -634,13 +634,16 @@ class SpacecraftHistory:
         if np.all(v1 == v2):
             return d1
 
-        # angle between v1, v2
         norm = d1.spherical.distance * d2.spherical.distance
-        theta = np.arccos(np.einsum('i...,i...->...', v1, v2)/norm)
+        cos_theta = (np.einsum('i...,i...->...', v1, v2) / norm).to_value(u.one)
+        theta_over_pi = np.arccos(np.clip(cos_theta, -1.0, 1.0)) / np.pi
 
-        # SLERP interpolated vector
-        den = np.sin(theta)
-        vi = (np.sin((1 - t) * theta) * v1 + np.sin(t * theta) * v2) / den
+        # Express the SLERP weights using sinc so each zero-angle pair
+        # takes the linear limit, even when other pairs in the batch move.
+        den = np.sinc(theta_over_pi)
+        w1 = (1 - t) * np.sinc((1 - t) * theta_over_pi) / den
+        w2 = t * np.sinc(t * theta_over_pi) / den
+        vi = w1 * v1 + w2 * v2
 
         r, lat, lon = cartesian_to_spherical(*vi)
         dvi = GCRS(ra=lon, dec=lat, distance=r,
