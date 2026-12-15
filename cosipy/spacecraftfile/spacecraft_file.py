@@ -759,12 +759,16 @@ class SpacecraftHistory:
         SLERP between Cartesian vectors v1 and v2, with shape (3, ...)
         """
 
-        # angle between v1, v2
         norm = np.linalg.norm(v1, axis=0) * np.linalg.norm(v2, axis=0)
-        theta = np.arccos(np.einsum('i...,i...->...', v1, v2)/norm)
+        cos_theta = (np.einsum('i...,i...->...', v1, v2) / norm).to_value(u.one)
+        theta_over_pi = np.arccos(np.clip(cos_theta, -1.0, 1.0)) / np.pi
 
-        den = np.sin(theta)
-        return (np.sin((1 - t) * theta) * v1 + np.sin(t * theta) * v2) / den
+        # Express the SLERP weights using sinc so each zero-angle pair
+        # takes the linear limit, even when other pairs in the batch move.
+        den = np.sinc(theta_over_pi)
+        w1 = (1 - t) * np.sinc((1 - t) * theta_over_pi) / den
+        w2 = t * np.sinc(t * theta_over_pi) / den
+        return w1 * v1 + w2 * v2
 
     @staticmethod
     def _interp_attitude(t, att1, att2):
